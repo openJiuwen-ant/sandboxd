@@ -91,6 +91,7 @@ func run() error {
 		Resources   *specs.LinuxResources
 		Annotations map[string]string
 		Env         []string
+		Mounts      []specs.Mount
 		Network     boot.CreateLinksAndRoutesArgs
 	}
 	if err := json.NewDecoder(os.Stdin).Decode(&child); err != nil {
@@ -107,6 +108,14 @@ func run() error {
 	spec := source.Spec
 	spec.Linux.CgroupsPath = child.CgroupPath
 	spec.Linux.Resources = child.Resources
+	for _, mount := range child.Mounts {
+		for index, slot := range spec.Mounts {
+			if slot.Destination == mount.Destination {
+				spec.Mounts[index] = mount
+				break
+			}
+		}
+	}
 	if spec.Annotations == nil {
 		spec.Annotations = make(map[string]string)
 	}
@@ -126,6 +135,7 @@ func run() error {
 	_, err = t.Fork(conf, container.ForkArgs{
 		ID: id, Env: child.Env, CgroupPath: child.CgroupPath, BundleDir: *bundle,
 		Stdout: out, Stderr: diagnostics, NetworkArgs: &child.Network,
+		Mounts: child.Mounts,
 	})
 	return err
 }

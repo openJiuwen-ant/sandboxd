@@ -31,3 +31,25 @@ func TestSeedRequestAdmission(t *testing.T) {
 		}
 	}
 }
+
+func TestSeedRequestHostWorkspaceMount(t *testing.T) {
+	cfg := config.RunscConfig{SeedHelper: "/runtime/runsc-seed", Platform: "kvm"}
+	req := &api.StartRequest{TemplateID: "warm", Mounts: []*api.Mount{{
+		Type: "bind", Target: "/data/work", Options: []string{"rw"},
+		Source: &api.Mount_HostPath{HostPath: t.TempDir()},
+	}}}
+	if err := validateSeedRequest(req, cfg); err != nil {
+		t.Fatalf("host workspace mount rejected: %v", err)
+	}
+	for _, mount := range []*api.Mount{
+		{Type: "volume", Target: "/data/work", Source: &api.Mount_HostPath{HostPath: "volume-name"}},
+		{Type: "bind", Target: "/", Source: &api.Mount_HostPath{HostPath: "/tmp/work"}},
+		{Type: "bind", Target: "/data/../work", Source: &api.Mount_HostPath{HostPath: "/tmp/work"}},
+		{Type: "bind", Target: "/data/work", Source: &api.Mount_HostPath{HostPath: "relative"}},
+	} {
+		req.Mounts = []*api.Mount{mount}
+		if err := validateSeedRequest(req, cfg); !errors.Is(err, errord.ErrInvalidArgument) {
+			t.Errorf("invalid workspace accepted: %v", mount)
+		}
+	}
+}

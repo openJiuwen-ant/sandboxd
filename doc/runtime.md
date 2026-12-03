@@ -279,13 +279,13 @@ Process readiness checks recovery, resource/image/storage modules and the result
 
 ## Forking from a live runsc seed
 
-An administrator can prepare a trusted single-container EROFS workload on a KVM or SlimVM node and fork it through the Start RPC. Seed initialization runs before the Sentry installs seccomp. Choose an initialized process, memory contents and files suitable for all callers with access to that template. The seed must reach its barrier without creating network endpoints. It opens `/proc/gvisor/checkpoint` read-write, writes `1`, then reads `restore\n` on the same descriptor in each child.
+An administrator can prepare a trusted single-container EROFS workload on a KVM or SlimVM node and fork it through the Start RPC. Seed initialization runs before the Sentry installs seccomp. Choose an initialized process, memory contents and files suitable for all callers with access to that template. The seed may initialize loopback services before reaching its barrier; each child preserves those local endpoints when sandboxd attaches its TAP. It opens `/proc/gvisor/checkpoint` read-write, writes `1`, then reads `restore\n` on the same descriptor in each child.
 
 Build the host helper and complete runsc bundle from the same gVisor source. Run these commands from the sandboxd checkout using a fresh sibling checkout for the Bazel build.
 
 ```sh
 git clone https://github.com/openJiuwen-ant/gvisor ../gvisor-seed
-git -C ../gvisor-seed checkout 6497d3baed5774d418fdfd366035dab17ed40ed2
+git -C ../gvisor-seed checkout 357e7b247479d4e9baa5bad3554155ef8c489b7b
 cp -R tools/runsc-seed/_bazel ../gvisor-seed/runsc/sandboxd_seed
 (cd ../gvisor-seed && make DOCKER_BUILD=false build BAZEL_OPTIONS="--config=x86_64" OPTIONS="-c opt" TARGETS="//runsc/sandboxd_seed:runsc-seed //:release")
 install -d /opt/seed-runtime
@@ -316,8 +316,14 @@ sbox delete sbox-python-a
 "$bin/runsc-seed" --runsc="$bin/runsc" --root="$root" delete python-warm
 ```
 
-Each child gets a sandboxd ID, a TAP and a cgroup when cgroup management is enabled. Guest CPU topology, credentials, command, cwd, root and mount topology come from the seed. Resource requests apply to the child host cgroup. The application can read per-child environment values from `/proc/gvisor/spec_environ` after the barrier. Standard streams use append-mode regular files, defaulting to `stdout.log` and `stderr.log` in the child bundle. A fork rejects process, rootfs and mount overrides. Seed-compatible EROFS and tmpfs mounts are inherited. Live host binds would require per-child Gofer attachment.
+Each child gets a sandboxd ID, a TAP and a cgroup when cgroup management is enabled. Guest CPU topology, credentials, command, cwd, root and mount topology come from the seed. Resource requests apply to the child host cgroup. The application can read per-child environment values from `/proc/gvisor/spec_environ` after the barrier. Standard streams use append-mode regular files, defaulting to `stdout.log` and `stderr.log` in the child bundle. A fork rejects process and rootfs overrides. Seed-compatible EROFS and tmpfs mounts are inherited. A host directory bind may replace a declared tmpfs workspace slot: sandboxd starts a private Gofer for that child and mounts the directory before releasing the checkpoint barrier. Use a stable seed cwd such as `/` and reopen workspace paths after restore; inherited cwd or open file handles continue referring to the seed filesystem. Submount overlays must remain disabled so writes reach the host directory. See [the live seed workspace contract](checkpoint-restore.md#live-seed-workspaces).
+
+For a seed with a `/workspace` tmpfs slot, supply a caller-owned directory with permissions suitable for the inherited guest user:
+
+```sh
+sbox start --template-id python-warm --sandbox-id sbox-python-a --mount /srv/workspaces/a:/workspace:bind:rw,nosuid,nodev
+```
 
 Keep the seed and its backing files alive until all children have been deleted. Losing a seed worker or deleting the template terminates its family. Recreate templates after a node reboot. Full checkpoint/destroy/restore of forked children requires separate qualification.
 
-Run `test/e2e/seed-fork.sh` with `SOCKET`, `RUNSC_ROOT`, `RUNSC_BINARY` and `SEED_HELPER` on the configured node. It checks inherited state, sibling write isolation, per-child environment, TCP over separate TAPs and independent deletion.
+Run `test/e2e/seed-fork.sh` with `SOCKET`, `RUNSC_ROOT`, `RUNSC_BINARY` and `SEED_HELPER` on the configured node. It checks inherited state, workspace availability on resume, host/guest read-write visibility, sibling isolation, read-only mounts, invalid mount rejection, per-child environment, TCP over separate TAPs and independent deletion. Deleting a child preserves caller-owned workspace files.

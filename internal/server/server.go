@@ -1944,6 +1944,9 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		}
 		xpuRuntimeAttempted = true
 	}
+	if fork {
+		runtimeConfig.Mounts = startReq.Mounts
+	}
 	if err := h.startSandboxRuntime(ctx, startReq.Runtime, runtimeConfig); err != nil {
 		return &runtime.StartResponse{
 			Code:    -1,
