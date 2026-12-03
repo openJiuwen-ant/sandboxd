@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run on a seed-enabled sandboxd node with static BusyBox and mkfs.erofs.
 set -euo pipefail
+trap 'echo "FAIL line=$LINENO command=$BASH_COMMAND" >&2' ERR
 
 : "${RUNSC_BINARY:?}" "${SEED_HELPER:?}" "${RUNSC_ROOT:?}" "${SOCKET:?}"
 platform=${RUNSC_PLATFORM:-kvm}
@@ -60,9 +61,21 @@ for mount in "$fixture/host-a:/undeclared" "$fixture/absent:/workspace"; do
     grep -Eq 'not a seed tmpfs slot|must be an existing directory' "$fixture/rejected"
 done
 guest() { "${runsc[@]}" exec "$1" /busybox "${@:2}"; }
+resumed_owner() {
+    guest "$1" sh -c '
+        for attempt in $(/busybox seq 1 100); do
+            if test -s /tmp/workspace-owner; then
+                exec /busybox cat /tmp/workspace-owner
+            fi
+            /busybox sleep 0.05
+        done
+        echo "workload did not publish its workspace marker" >&2
+        exit 1
+    '
+}
 # The workload reads the host marker immediately after its checkpoint barrier.
-[[ $(guest "$a" cat /tmp/workspace-owner) = a ]]
-[[ $(guest "$b" cat /tmp/workspace-owner) = b ]]
+[[ $(resumed_owner "$a") = a ]]
+[[ $(resumed_owner "$b") = b ]]
 for pair in "$a:a" "$b:b"; do
     id=${pair%:*}
     owner=${pair##*:}
@@ -76,7 +89,7 @@ guest "$b" test ! -e /workspace/only-a
 ln -s "$fixture/host-b" "$fixture/host-a/peer"
 guest "$a" test ! -e /workspace/peer/owner
 "${client[@]}" start --template-id "$seed" --sandbox-id "$ro" --mount "$fixture/host-a:/workspace:bind:ro" --quiet
-[[ $(guest "$ro" cat /tmp/workspace-owner) = a ]]
+[[ $(resumed_owner "$ro") = a ]]
 if guest "$ro" touch /workspace/forbidden >"$fixture/readonly" 2>&1; then
     echo "read-only workspace accepted a write" >&2
     exit 1
