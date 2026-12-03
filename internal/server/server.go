@@ -1765,6 +1765,9 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		InitialFiles:            sandboxFiles.InitialFiles(),
 		ManagedHosts:            sandboxFiles.ManagedHosts(),
 	}
+	if fork {
+		runtimeConfig.Mounts = startReq.Mounts
+	}
 	if err := h.startSandboxRuntime(ctx, startReq.Runtime, runtimeConfig); err != nil {
 		return &runtime.StartResponse{
 			Code:    -1,

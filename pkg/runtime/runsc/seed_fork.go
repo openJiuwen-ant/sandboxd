@@ -41,8 +41,14 @@ func (c *Client) Fork(ctx context.Context, bundle string, child svc.StartConfig)
 		Resources   *svc.LinuxResources
 		Annotations map[string]string
 		Env         []string
+		Mounts      []svc.Mount
 		Network     *createLinksAndRoutesArgs
 	}{CgroupPath: child.CgroupPath, Resources: svc.OCIResources(nil, child.Resources), Annotations: child.Annotations, Network: netArgs}
+	for _, mount := range child.Mounts {
+		request.Mounts = append(request.Mounts, svc.Mount{
+			Type: mount.GetType(), Source: mount.GetHostPath(), Destination: mount.GetTarget(), Options: mount.GetOptions(),
+		})
+	}
 	for _, env := range child.Envs {
 		request.Env = append(request.Env, env.Key+"="+env.Value)
 	}
