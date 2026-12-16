@@ -1,5 +1,11 @@
 # Checkpoint and restore
 
+## Live seed workspaces
+
+A runsc `template_id` start may provide `bind` mounts backed by existing absolute host directories. Each destination must match a tmpfs workspace slot declared by the trusted seed. The child receives its own isolated Gofer and mounts these directories while guest tasks are still paused, before releasing the checkpoint barrier. Submount overlays must be disabled so writes reach the caller-owned directory. The seed must not retain user-data file descriptors or a working directory inside a replaceable workspace; use a stable working directory such as `/` during preparation and reopen workspace paths after restore.
+
+Only host directory binds are supported on this fork path; managed volumes, S3 and OCI image mounts remain outside this contract. Read-only options are enforced by both the Gofer and guest mount. Deleting or rolling back a child terminates its Gofer without deleting the supplied directories. File checkpoint/restore of children with these late-mounted workspaces has not been qualified by the seed-fork workflow.
+
 ## Experimental runtime image collections
 
 The optional `[plugin.image].management_socket` exposes immutable OCI image preparation to a trusted node runtime adapter over a private Unix socket (0700 parent, 0600 socket). It is never mounted into a sandbox. The adapter exports ROFS through an operator-owned read-only collection and registers its checked metadata with inner containerd; Docker lower content remains outside the writable checkpoint. Arbitrary sandbox host-path access is not authorized by this API.
