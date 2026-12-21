@@ -119,6 +119,7 @@ type sandboxService struct {
 	runscACLRecoveryPending           atomic.Bool
 	checkpointMu                      sync.Mutex
 	checkpointing                     map[string]string
+	stopGuestPull                     func()
 	managedGCCancel                   chan struct{}
 	managedGCWait                     sync.WaitGroup
 	restoreAdmissionMu                sync.Mutex
@@ -615,6 +616,7 @@ func (h *sandboxService) ListAvailableRuntimes(
 			runtimes = append(runtimes, info)
 			continue
 		}
+		info.SelectiveEgressV1 = runtimeClass == config.RuntimeNameRunsc && !h.runscACLRecoveryPending.Load() && h.aclMgr.SelectiveReady()
 		if _, ok := handler.(svc.CheckpointHandler); ok {
 			info.SupportsCheckpointRestore = true
 		}
@@ -645,6 +647,9 @@ func (h *sandboxService) Run() error {
 		}
 		break
 	}
+	if err := h.startGuestPull(); err != nil {
+		return err
+	}
 	h.recoveryReady.Store(true)
 	// Manager.Start is the blocking event loop. Launch deferred cleanup first.
 	h.startDeferredCleanup()
@@ -655,6 +660,9 @@ func (h *sandboxService) Run() error {
 func (h *sandboxService) Shutdown() {
 	h.ready.Store(false)
 	h.recoveryReady.Store(false)
+	if h.stopGuestPull != nil {
+		h.stopGuestPull()
+	}
 	if h.managedGCCancel != nil {
 		close(h.managedGCCancel)
 		h.managedGCWait.Wait()
@@ -773,7 +781,7 @@ func (h *sandboxService) RegisterServer(server *grpc.Server) {
 // Without this, a recreated pod that reuses a hostPath volume would inherit
 // the previous pod's registrations, sandbox OCI bundles, and bbolt
 // buckets, causing register-with-same-name to silently no-op.
-func resetStateIfPodChanged(storeDir, rootDir, imageManagerRoot string) error {
+func resetStateIfPodChanged(storeDir, rootDir, imageManagerRoot, collectionRoot string) error {
 	current, err := os.Hostname()
 	if err != nil {
 		return fmt.Errorf("get hostname: %w", err)
@@ -783,6 +791,9 @@ func resetStateIfPodChanged(storeDir, rootDir, imageManagerRoot string) error {
 		return nil
 	}
 
+	if err := resetImageCollections(collectionRoot); err != nil {
+		return err
+	}
 	logrus.Infof("pod identity changed (hostname=%q): wiping persisted state in %s, %s, %s", current, storeDir, rootDir, imageManagerRoot)
 	if err := os.RemoveAll(storeDir); err != nil {
 		return fmt.Errorf("remove storeDir %s: %w", storeDir, err)
@@ -867,6 +878,12 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	} else if err := toml.NewDecoder(bytes.NewReader(configBytes)).Decode(&cfg); err != nil {
 		return nil, err
 	}
+	configureDinD(&cfg)
+	for name, profile := range cfg.ManagedRuntimeProfiles {
+		if profile.PullTimeout <= 0 {
+			return nil, fmt.Errorf("managed runtime profile %q: pull_timeout must be positive", name)
+		}
+	}
 	if err := validateRuntimeFilestore(cfg.RuntimeConfig); err != nil {
 		return nil, err
 	}
@@ -891,7 +908,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	var gate *rebootGate
 	if path := os.Getenv("AKERNEL_REBOOT_FENCE_PATH"); path != "" {
 		// Validate before resetStateIfPodChanged can remove these directories.
-		gate, err = loadRebootGate(path, cfg.StoreDir, filepath.Join(cfg.RootDir, "containers"), cfg.ImageManagerRoot)
+		gate, err = loadRebootGate(path, cfg.StoreDir, filepath.Join(cfg.RootDir, "containers"), cfg.ManagedRuntimeRoot, cfg.ImageManagerRoot)
 		if err != nil {
 			return nil, fmt.Errorf("load local reboot fence: %w", err)
 		}
@@ -902,6 +919,17 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		return nil, fmt.Errorf("network configuration: %w", err)
 	}
 	cfg.NatBackend = natBackend
+	if cfg.SelectiveEgressPort != 0 {
+		if !cfg.EnableNetworkACL {
+			return nil, errors.New("selective_egress_port requires enable_network_acl")
+		}
+		if cfg.NatBackend != config.NatBackendBpfnat || cfg.SelectiveEgressPort == 53 {
+			return nil, errors.New("selective egress requires bpfnat and a non-DNS port")
+		}
+	}
+	if cfg.EnableNetworkACL && cfg.InterfaceCacheSize <= 0 {
+		return nil, errors.New("network ACL requires interface management")
+	}
 	if configurable, ok := networkmanager.NetworkManagers[natBackend].(networkmanager.ConfigurableNetworkManager); ok {
 		if err := configurable.Configure(networkmanager.BackendConfig{
 			Device:          cfg.BpfnatDevice,
@@ -911,7 +939,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		}
 	}
 
-	if err := resetStateIfPodChanged(cfg.StoreDir, cfg.RootDir, cfg.ImageManagerRoot); err != nil {
+	if err := resetStateIfPodChanged(cfg.StoreDir, cfg.RootDir, cfg.ImageManagerRoot, cfg.ManagedRuntimeRoot); err != nil {
 		return nil, fmt.Errorf("reset state on pod change: %w", err)
 	}
 	if err := reconcileHostBoot(cfg.StoreDir); err != nil {
@@ -971,8 +999,15 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	if err != nil {
 		return nil, err
 	}
+	// Keep lifecycle management available for surviving owners even if
+	// new guest requests are no longer admitted.
+	_, recordsErr := os.Stat(filepath.Join(cfg.ManagedRuntimeRoot, "records"))
+	if recordsErr != nil && !os.IsNotExist(recordsErr) {
+		return nil, recordsErr
+	}
 	imgMod, err := imagemanager.NewModule(imagemanager.Config{
 		RegistrySchemes:   registrySchemes,
+		ManagedPulls:      cfg.HasGuestPulls() || recordsErr == nil,
 		ManagementSocket:  cfg.ManagementSocket,
 		OCIZeroRefTTL:     cfg.OCIZeroRefTTL,
 		Root:              cfg.ImageManagerRoot,
@@ -1012,6 +1047,11 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 			_ = stateStore.Close()
 		}
 	}()
+	if !cfg.EnableNetworkACL {
+		if err := networkacl.CleanupDisabled(stateStore, networkmanager.BridgeName); err != nil {
+			return nil, fmt.Errorf("clean up disabled selective delivery: %w", err)
+		}
+	}
 	s := &sandboxService{
 		config:                            cfg,
 		store:                             stateStore,
@@ -1132,7 +1172,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		metrics.RecordResourceGauge("interface", float64(interfaceMgr.CacheSizeLimit()))
 		defer func() {
 			if retErr != nil {
-				_ = interfaceMgr.ShutDown()
+				retErr = errors.Join(retErr, interfaceMgr.AbortStartup())
 			}
 		}()
 	}
@@ -1141,10 +1181,10 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		logrus.Info("local DNAT forwarding enabled for callers sharing sandboxd's network namespace")
 	}
 	if cfg.EnableNetworkACL {
-		if interfaceMgr == nil {
-			return nil, errors.New("network ACL requires interface management")
-		}
 		s.aclMgr, err = networkacl.New(networkacl.Config{
+			TrustedLocalEndpoints:              s.trustedLocalEndpoints(),
+			SelectiveEgressPort:                cfg.SelectiveEgressPort,
+			BridgeName:                         networkmanager.BridgeName,
 			Backend:                            cfg.NatBackend,
 			BridgeIP:                           interfaceMgr.BridgeIp,
 			ResolverPath:                       cfg.ResolvConfPath,
@@ -1269,6 +1309,9 @@ func (h *sandboxService) SetNetworkPolicy(
 	current, err := h.sandboxManager.Get(request.SandboxID)
 	if err != nil {
 		return nil, errord.ToGRPC(err)
+	}
+	if policy.RequiresProxy() && (current.Metadata == nil || current.Metadata.RuntimeHandler != config.RuntimeNameRunsc) {
+		return nil, errord.ToGRPCf(errord.ErrFailedPrecondition, "PROXY delivery requires runsc")
 	}
 	if current.Metadata != nil && current.Metadata.RuntimeHandler == config.RuntimeNameRunc {
 		return nil, errord.ToGRPC(fmt.Errorf(
@@ -1438,24 +1481,18 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		return &runtime.StartResponse{Code: -1, Message: err.Error()},
 			errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrInvalidArgument))
 	}
-	managedRollback, err := h.prepareManagedRuntime(ctx, startReq, checkpointDir)
+	managed, err := h.configureManagedRuntime(startReq, checkpointDir)
 	if err != nil {
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
 	}
-	managedCommitted := false
-	var managedOwnerRelease func()
-	defer func() {
-		if !managedCommitted && managedOwnerRelease != nil {
-			managedOwnerRelease()
-		}
-		if managedRollback != nil {
-			managedRollback()
-		}
-	}()
 	networkPolicy, err := networkacl.NormalizePolicy(startReq.NetworkPolicy)
 	if err != nil {
 		wrapped := errord.ToGRPC(fmt.Errorf("invalid network policy: %v: %w", err, errord.ErrInvalidArgument))
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, wrapped
+	}
+	if networkPolicy.RequiresProxy() && (startReq.Runtime != config.RuntimeNameRunsc || !h.aclMgr.SelectiveReady()) {
+		err := errors.New("selective_egress_v1 requires runsc and a ready node proxy")
+		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrFailedPrecondition))
 	}
 	if startReq.Runtime == config.RuntimeNameRunc && !networkPolicy.Empty() {
 		err := errors.New("network ACL is not supported by runtime runc")
@@ -1638,19 +1675,31 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		}, errord.ToGRPC(err)
 	}
 	startReq.SandboxID = sandboxID
-	owner, managedRelease, claimErr := h.claimManagedSandbox(ctx, sandboxID, startReq.Labels[managedCollectionLabel])
-	managedOwnerRelease = managedRelease
-	err = claimErr
+	if err := h.validateRestoreTarget(startReq.Runtime, sandboxID, checkpointDir); err != nil {
+		h.sandboxManager.ReleaseID(sandboxID)
+		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrInvalidArgument))
+	}
+	managedRollback, err := h.prepareManagedRuntime(ctx, managed, checkpointDir)
+	if err != nil {
+		h.sandboxManager.ReleaseID(sandboxID)
+		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
+	}
+	if managedRollback != nil {
+		defer managedRollback()
+	}
+	owner, managedOwnerRelease, err := h.claimManagedSandbox(ctx, sandboxID, startReq.Labels[managedCollectionLabel])
+	managedCommitted := false
 	if err != nil {
 		h.sandboxManager.ReleaseID(sandboxID)
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
 	}
 	if owner != "" {
+		defer func() {
+			if !managedCommitted {
+				managedOwnerRelease()
+			}
+		}()
 		startReq.Labels[managedOwnerLabel] = owner
-	}
-	if err := h.validateRestoreTarget(startReq.Runtime, sandboxID, checkpointDir); err != nil {
-		h.sandboxManager.ReleaseID(sandboxID)
-		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrInvalidArgument))
 	}
 	startSucceeded := false
 	var preparedFilesystem *preparedFS
@@ -1856,6 +1905,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		startReq.InjectEntrypoint,
 		sandboxHostsPolicy{
 			runtime:       startReq.Runtime,
+			dind:          startReq.Labels[managedProfileLabel] == dindCollection,
 			rootReadonly:  svc.EffectiveRootReadonly(startReq.Rootfs.GetReadonly(), startReq.WritableLayerLimitBytes, specUpdates),
 			checkpointDir: checkpointDir,
 		},

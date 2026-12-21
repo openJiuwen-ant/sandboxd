@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/conversion"
 )
@@ -57,8 +58,18 @@ type PluginConfig struct {
 
 	XPUConfig `toml:"xpu" json:"xpu"`
 
+	DinD                 *DinDConfig `toml:"dind" json:"dind,omitempty"`
 	ImageManagerConfig   `toml:"image" json:"image"`
 	ManagedRuntimeConfig `toml:"managed_runtime" json:"managedRuntime"`
+}
+
+// DinDConfig grants image access without selecting a sandbox rootfs.
+type DinDConfig struct {
+	AllowedTenants          []string      `toml:"allowed_tenants" json:"allowedTenants"`
+	Registry                string        `toml:"registry" json:"registry"`
+	RegistryInsecure        bool          `toml:"registry_insecure" json:"registryInsecure"`
+	PullTimeout             time.Duration `toml:"pull_timeout" default:"10m" json:"pullTimeout"`
+	OCIFallbackOnNydusError bool          `toml:"oci_fallback_on_nydus_error" json:"ociFallbackOnNydusError"`
 }
 
 // ManagedRuntimeConfig is deployment-owned. Guests select a profile name only.
@@ -68,6 +79,7 @@ type ManagedRuntimeConfig struct {
 }
 
 type ManagedRuntimeProfile struct {
+	DinD             bool   `toml:"dind" json:"dind,omitempty"`
 	Image            string `toml:"image" json:"image"`
 	BootstrapRoot    string `toml:"bootstrap_root" json:"bootstrapRoot"`
 	Registry         string `toml:"registry" json:"registry"`
@@ -81,6 +93,9 @@ type ManagedRuntimeProfile struct {
 	AllowedTenants          []string          `toml:"allowed_tenants" json:"allowedTenants"`
 	WritableMB              int               `toml:"writable_mb" json:"writableMB"`
 	MinimumRootMB           int               `toml:"minimum_root_mb" json:"minimumRootMB"`
+	// PullTimeout applies separately to DinD metadata and snapshot requests.
+	PullTimeout             time.Duration `toml:"pull_timeout" default:"10m" json:"pullTimeout,omitempty"`
+	OCIFallbackOnNydusError bool          `toml:"oci_fallback_on_nydus_error" json:"ociFallbackOnNydusError,omitempty"`
 }
 
 // MinimumStorageMB includes the private image upper and a usable root layer.
@@ -441,6 +456,11 @@ type NetworkConfig struct {
 	// proxy. It is disabled by default so existing nodes keep their current
 	// networking and resolver behavior.
 	EnableNetworkACL bool `toml:"enable_network_acl" json:"enableNetworkACL"`
+	// SelectiveEgressPort opts in to IPv4 TCP TPROXY on the sandbox bridge.
+	// Zero disables node steering. The listener must be owned by trusted Egress.
+	SelectiveEgressPort uint16 `toml:"selective_egress_port" json:"selectiveEgressPort"`
+	// Exact node-local TCP services reachable over ACL-authorized DIRECT paths.
+	TrustedLocalEndpoints []string `toml:"trusted_local_endpoints" json:"trustedLocalEndpoints"`
 
 	// DNSProxyConcurrencyLimit bounds DNS requests and TCP connections handled
 	// concurrently across all sandboxes. Zero selects the safe default.

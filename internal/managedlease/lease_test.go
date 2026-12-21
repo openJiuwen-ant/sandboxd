@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-func TestLiveSnapshotAndRestoredCloneProtectUntilLastReference(t *testing.T) {
+func TestLiveOwnersProtectUntilLastReference(t *testing.T) {
 	s := Store{Root: t.TempDir()}
 	id := strings.Repeat("a", 32)
 	if err := s.Create(id); err != nil {
@@ -18,16 +18,16 @@ func TestLiveSnapshotAndRestoredCloneProtectUntilLastReference(t *testing.T) {
 	}
 	ctx := context.Background()
 	live := filepath.Join(s.Root, "owners", "source")
-	snapshot := filepath.Join(t.TempDir(), CheckpointFile)
+	pending := filepath.Join(s.Root, "pending", "start")
 	clone := filepath.Join(s.Root, "owners", "clone")
-	for _, path := range []string{live, snapshot, clone} {
+	for _, path := range []string{live, pending, clone} {
 		if err := s.Pin(ctx, id, path); err != nil {
 			t.Fatal(err)
 		}
 	}
 	calls := 0
 	cleanup := func() error { calls++; return nil }
-	for _, path := range []string{live, snapshot, clone} {
+	for _, path := range []string{live, pending, clone} {
 		if done, err := s.Collect(ctx, id, cleanup); done || err != nil {
 			t.Fatalf("collected referenced collection: %v %v", done, err)
 		}
@@ -50,12 +50,17 @@ func TestRetirementDrainsOperationsAndFencesLatePins(t *testing.T) {
 	if err := s.Create(id); err != nil {
 		t.Fatal(err)
 	}
-	operation, err := s.Lock(ctx, id, false)
+	operation, err := s.ReadLock(ctx, id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	timeout, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
 	defer cancel()
+	other, err := s.ReadLock(timeout, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
 	called := false
 	if _, err := s.Collect(timeout, id, func() error { called = true; return nil }); !errors.Is(err, context.DeadlineExceeded) || called {
 		t.Fatalf("retirement did not drain operation: %v", err)
@@ -91,7 +96,7 @@ func TestPinDoesNotAdoptForeignLinkOrUnknownCollection(t *testing.T) {
 		t.Fatal("invented an unknown lease")
 	}
 	if err := s.VerifyPin(ctx, id, path); err == nil {
-		t.Fatal("copied checkpoint marker was accepted as a lease")
+		t.Fatal("copied owner file was accepted as a lease")
 	}
 }
 
