@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -44,6 +45,7 @@ const (
 
 type Config struct {
 	SelectiveEgressPort                uint16
+	BridgeControlPort                  uint16
 	TrustedLocalEndpoints              []string
 	BridgeName                         string
 	Backend                            string
@@ -60,6 +62,7 @@ type Binding struct {
 	SandboxID string
 	IP        net.IP
 	HostVeth  string
+	GuestMAC  net.HardwareAddr
 }
 
 type persistedEntry struct {
@@ -70,6 +73,7 @@ type persistedEntry struct {
 	Revision     uint64                 `json:"revision,omitempty"`
 	IP           string                 `json:"ip"`
 	HostVeth     string                 `json:"host_veth"`
+	GuestMAC     net.HardwareAddr       `json:"guest_mac,omitempty"`
 	IfIndex      int                    `json:"ifindex"`
 	Generation   uint64                 `json:"generation"`
 	Policy       Policy                 `json:"policy"`
@@ -251,16 +255,17 @@ const (
 )
 
 type Manager struct {
-	steering    *steering
-	closeMu     sync.Mutex
-	mu          sync.RWMutex
-	operations  map[string]*entryOperation
-	persistMu   sync.Mutex
-	durable     map[string]persistedEntry
-	qdiscMu     sync.Mutex
-	lifecycleMu contextlock.RWMutex
-	closed      bool
-	removals    map[string]*removal
+	steering      *steering
+	controlBridge int
+	closeMu       sync.Mutex
+	mu            sync.RWMutex
+	operations    map[string]*entryOperation
+	persistMu     sync.Mutex
+	durable       map[string]persistedEntry
+	qdiscMu       sync.Mutex
+	lifecycleMu   contextlock.RWMutex
+	closed        bool
+	removals      map[string]*removal
 
 	store         store.DbStore
 	bridgeIP      net.IP
@@ -299,13 +304,17 @@ func New(config Config) (*Manager, error) {
 	if backend == "" {
 		backend = aclBackendBPFNAT
 	}
-	if config.SelectiveEgressPort != 0 && (backend != aclBackendBPFNAT || config.DisableAttach || config.DisableProxy) {
-		return nil, fmt.Errorf("selective egress requires bpfnat, TC and DNS proxy")
+	if config.SelectiveEgressPort != 0 && ((backend == aclBackendBPFNAT && config.DisableAttach) || config.DisableProxy) {
+		return nil, fmt.Errorf("selective egress requires an active ACL backend and DNS proxy")
 	}
 	var endpoints []netip.AddrPort
 	if config.SelectiveEgressPort != 0 {
 		var err error
-		endpoints, err = localEndpoints(config.TrustedLocalEndpoints, config.SelectiveEgressPort)
+		trusted := config.TrustedLocalEndpoints
+		if config.BridgeControlPort != 0 {
+			trusted = append(slices.Clone(trusted), fmt.Sprintf("%s:%d", bridgeIP, config.BridgeControlPort))
+		}
+		endpoints, err = localEndpoints(trusted, config.SelectiveEgressPort)
 		if err != nil {
 			return nil, err
 		}
@@ -314,6 +323,9 @@ func New(config Config) (*Manager, error) {
 		if err := manager.disableSteering(config.BridgeName); err != nil {
 			return nil, err
 		}
+	}
+	if err := manager.configureControl(config.BridgeName, config.BridgeControlPort, config.SelectiveEgressPort); err != nil {
+		return nil, fmt.Errorf("initialize bridge control: %w", err)
 	}
 	switch backend {
 	case aclBackendIPTables:
@@ -341,6 +353,9 @@ func New(config Config) (*Manager, error) {
 			}
 		}
 	}()
+	if manager.iptables != nil && config.SelectiveEgressPort != 0 && manager.iptables.batch == nil {
+		return nil, fmt.Errorf("selective egress requires matching iptables save/restore tools")
+	}
 	if !config.DisableProxy {
 		globalLimit := config.DNSProxyConcurrencyLimit
 		if globalLimit == 0 {
@@ -369,7 +384,11 @@ func New(config Config) (*Manager, error) {
 		)
 	}
 	if config.SelectiveEgressPort != 0 {
-		manager.steering = &steering{db: config.Store, port: config.SelectiveEgressPort, bridge: config.BridgeName, gateway: bridgeIP.String(), local: endpoints}
+		manager.steering = &steering{controlPort: config.BridgeControlPort, bridgeOnly: manager.controlBridge != 0, useIPTables: manager.iptables != nil, db: config.Store, port: config.SelectiveEgressPort, bridge: config.BridgeName, gateway: bridgeIP.String(), local: endpoints}
+		if manager.iptables != nil {
+			manager.iptables.steering = manager.steering
+			manager.iptables.syncPort = manager.syncDeliveryPort
+		}
 		if err := manager.steering.install(); err != nil {
 			if manager.dns != nil {
 				_ = manager.dns.close()
@@ -377,7 +396,9 @@ func New(config Config) (*Manager, error) {
 			return nil, fmt.Errorf("initialize selective delivery: %w", err)
 		}
 		manager.steering.healthy.Store(manager.steering.probe())
-		manager.grantWG.Go(func() { manager.steering.monitor(manager.grantStop) })
+	}
+	if manager.steering != nil || manager.controlBridge != 0 {
+		manager.grantWG.Go(func() { manager.monitorSteering(config.BridgeName, config.BridgeControlPort) })
 	}
 	manager.grantWG.Add(1)
 	go manager.sweepDomainGrants()
@@ -442,6 +463,13 @@ func (m *Manager) OwnerIDs() []string {
 	return ids
 }
 
+// HasPolicy reports whether the persisted owner needs managed runc DNS at startup.
+func (m *Manager) HasPolicy(id string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return !m.entries[id].Policy.Empty()
+}
+
 func (m *Manager) Restore(active map[string]Binding) error {
 	return m.RestoreRetaining(active, nil)
 }
@@ -487,6 +515,7 @@ func (m *Manager) RestoreRetainingContext(ctx context.Context, active map[string
 		oldEntry := entry
 		entry.IP = binding.IP.String()
 		entry.HostVeth = binding.HostVeth
+		entry.GuestMAC = binding.GuestMAC
 		entry.IfIndex = link.Attrs().Index
 		entry.Orphaned = false
 		entry.Incarnation = uuid.NewString()
@@ -545,6 +574,18 @@ func (m *Manager) RestoreRetainingContext(ctx context.Context, active map[string
 		}
 		m.sourceIndex[entry.IP] = sandboxID
 	}
+	if m.controlBridge != 0 {
+		m.mu.Unlock()
+		// Exclusive lifecycle access keeps the registration set stable.
+		sources, err := m.controlSources()
+		if err == nil {
+			err = nft("flush set ip sd_control sources\n" + sources)
+		}
+		m.mu.Lock()
+		if err != nil {
+			return fmt.Errorf("restore bridge control sources: %w", err)
+		}
+	}
 	if err := m.persistLocked(); err != nil {
 		return fmt.Errorf("persist restored network ACL state: %w", err)
 	}
@@ -563,6 +604,12 @@ func (m *Manager) Register(binding Binding, policy Policy) error {
 	link, err := netlink.LinkByName(binding.HostVeth)
 	if err != nil {
 		return fmt.Errorf("find host endpoint %s: %w", binding.HostVeth, err)
+	}
+	if m.controlBridge != 0 {
+		bridge, err := netlink.LinkByIndex(m.controlBridge)
+		if err != nil || link.Attrs().MasterIndex != m.controlBridge || !bridgeAddress(bridge, m.bridgeIP.String()) {
+			return fmt.Errorf("bridge control unavailable: %w", errord.ErrFailedPrecondition)
+		}
 	}
 	// Reserve all endpoint identities before crossing either the durable or kernel
 	// barrier. No index lock is held while a prior orphan is reclaimed.
@@ -601,7 +648,7 @@ func (m *Manager) Register(binding Binding, policy Policy) error {
 			}
 			continue
 		}
-		entry := persistedEntry{Incarnation: uuid.NewString(), Revision: 1, IP: binding.IP.String(), HostVeth: binding.HostVeth, IfIndex: link.Attrs().Index, Policy: policy, KernelPolicyAbsent: policy.Empty()}
+		entry := persistedEntry{Incarnation: uuid.NewString(), Revision: 1, IP: binding.IP.String(), HostVeth: binding.HostVeth, GuestMAC: binding.GuestMAC, IfIndex: link.Attrs().Index, Policy: policy, KernelPolicyAbsent: policy.Empty()}
 		if policy.RequiresProxy() {
 			entry.tcpNames = &tcpNames{}
 		}
@@ -628,6 +675,9 @@ func (m *Manager) Register(binding Binding, policy Policy) error {
 		}
 		if err == nil {
 			err = m.applyLocked(persistedEntry{}, entry, reconcileEndpoint)
+		}
+		if err == nil && m.controlBridge != 0 {
+			err = controlSource(entry.IP, false)
 		}
 		if err != nil {
 			return errors.Join(err, m.removeEntry(binding.SandboxID, entry))
@@ -688,7 +738,7 @@ func (m *Manager) SetPolicy(sandboxID string, policy Policy) error {
 
 func (m *Manager) rollbackApplyLocked(old, attempted persistedEntry) error {
 	if m.iptables != nil {
-		return m.iptables.rollback(old, attempted)
+		return errors.Join(m.iptables.rollback(old, attempted), m.updateFDB(attempted, old))
 	}
 	return m.applyLocked(attempted, old, replacePolicy)
 }
@@ -787,13 +837,14 @@ func (m *Manager) cleanupEntryLocked(sandboxID string, entry persistedEntry) err
 
 func (m *Manager) cleanupKernel(entry persistedEntry) error {
 	if m.iptables != nil {
-		return m.iptables.cleanup(entry)
+		return errors.Join(m.iptables.cleanup(entry), m.updateFDB(entry, persistedEntry{}))
 	}
 	m.clearTCPUpdate(entry)
 
 	return errors.Join(
 		m.removePolicyMapLocked(entry.IfIndex),
 		m.detachLocked(entry),
+		m.updateFDB(entry, persistedEntry{}),
 		m.deleteRulesLocked(entry.IfIndex, 0),
 		m.deleteDynamicStateLocked(entry.IfIndex, 0, 0),
 	)
@@ -807,6 +858,9 @@ const (
 )
 
 func (m *Manager) applyLocked(old, next persistedEntry, mode applyMode) error {
+	if err := m.updateFDB(old, next); err != nil {
+		return fmt.Errorf("update selective bridge forwarding: %w", err)
+	}
 	if m.iptables != nil {
 		next.tcpNames.observe(next.DomainGrants)
 		return m.iptables.apply(old, next)
@@ -1167,12 +1221,12 @@ func (m *Manager) attachLocked(entry persistedEntry) error {
 		out, in = m.objects.ManagedOut, m.objects.ManagedIn
 	}
 	if err := m.attachOneLocked(link, netlink.HANDLE_MIN_INGRESS, ingressHandle,
-		"sd_acl_out", out); err != nil {
+		"sd_acl_out", out, false); err != nil {
 		_ = m.removeOwnedQdiscLocked(link)
 		return err
 	}
 	if err := m.attachOneLocked(link, netlink.HANDLE_MIN_EGRESS, egressHandle,
-		"sd_acl_in", in); err != nil {
+		"sd_acl_in", in, false); err != nil {
 		_ = m.detachOneLocked(link, netlink.HANDLE_MIN_INGRESS, ingressHandle, "sd_acl_out")
 		_ = m.removeOwnedQdiscLocked(link)
 		return err
@@ -1180,17 +1234,30 @@ func (m *Manager) attachLocked(entry persistedEntry) error {
 	return nil
 }
 
-func (m *Manager) attachOneLocked(link netlink.Link, parent uint32, handle uint16, name string, program *ebpf.Program) error {
-	created, err := ensureClsact(link)
-	if err != nil {
+func (m *Manager) attachOneLocked(link netlink.Link, parent uint32, handle uint16, name string, program *ebpf.Program, repair bool) error {
+	wantedHandle := netlink.MakeHandle(0, handle)
+	install := netlink.FilterReplace
+	if repair {
+		// Policy updates use pinned maps. Never replace a live program in
+		// the readiness loop, even if another owner races the check.
+		filters, err := netlink.FilterList(link, parent)
+		if err != nil {
+			return err
+		}
+		for _, f := range filters {
+			if f.Attrs().Priority != filterPriority || f.Attrs().Handle != wantedHandle {
+				continue
+			}
+			if bpf, ok := f.(*netlink.BpfFilter); ok && bpf.Name == name && bpf.DirectAction {
+				return nil
+			}
+			return fmt.Errorf("conflicting %s filter on %s", name, link.Attrs().Name)
+		}
+		install = netlink.FilterAdd
+	}
+	if _, err := m.ensureEndpointClsact(link); err != nil {
 		return err
 	}
-	if created {
-		m.qdiscMu.Lock()
-		m.ownedQdiscs[link.Attrs().Index] = struct{}{}
-		m.qdiscMu.Unlock()
-	}
-	wantedHandle := netlink.MakeHandle(0, handle)
 	filter := &netlink.BpfFilter{
 		FilterAttrs: netlink.FilterAttrs{
 			LinkIndex: link.Attrs().Index,
@@ -1201,7 +1268,7 @@ func (m *Manager) attachOneLocked(link netlink.Link, parent uint32, handle uint1
 		},
 		Fd: program.FD(), Name: name, DirectAction: true,
 	}
-	if err := netlink.FilterReplace(filter); err != nil {
+	if err := install(filter); err != nil {
 		return fmt.Errorf("attach %s to %s: %w", name, link.Attrs().Name, err)
 	}
 	return nil
@@ -1266,6 +1333,20 @@ func ensureClsact(link netlink.Link) (bool, error) {
 		return false, fmt.Errorf("add clsact to %s: %w", link.Attrs().Name, err)
 	}
 	return true, nil
+}
+
+func (m *Manager) ensureEndpointClsact(link netlink.Link) (bool, error) {
+	created, err := ensureClsact(link)
+	if err != nil {
+		return false, err
+	}
+	m.qdiscMu.Lock()
+	defer m.qdiscMu.Unlock()
+	if created {
+		m.ownedQdiscs[link.Attrs().Index] = struct{}{}
+	}
+	_, owned := m.ownedQdiscs[link.Attrs().Index]
+	return owned, nil
 }
 
 func (m *Manager) removeOwnedQdiscLocked(link netlink.Link) error {
