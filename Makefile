@@ -24,6 +24,13 @@ GOFLAGS ?=
 # Root directory of the project (absolute path).
 ROOTDIR=$(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 
+# Release binary hardening. Keep caller-provided CGO flags so separately built
+# dependencies can still provide include and library paths.
+RELEASE_CGO_CFLAGS ?= -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2
+RELEASE_CGO_LDFLAGS ?= -Wl,-z,relro,-z,now
+RELEASE_GO_LDFLAGS ?= -s -w -bindnow
+RELEASE_PURE_GO_LDFLAGS ?= -linkmode=internal -s -w -bindnow
+
 PACKAGE_VERSION=$(shell sed -n '1p' version/VERSION)
 
 RELEASE_GOOS=linux
@@ -75,19 +82,27 @@ release: release-binary release-cli runc-shim sandbox-logger firecracker-agent
 
 release-binary:
 	@echo "Building output/sandboxd"
-	@CGO_ENABLED=1 GOOS=$(RELEASE_GOOS) GOARCH=$(RELEASE_GOARCH) $(GO) build -o output/sandboxd -tags "seccomp apparmor" ./cmd/sandboxd
+	@CGO_ENABLED=1 GOOS=$(RELEASE_GOOS) GOARCH=$(RELEASE_GOARCH) \
+		CC="$(CC)" \
+		CGO_CFLAGS="$(strip $(CGO_CFLAGS) $(RELEASE_CGO_CFLAGS))" \
+		CGO_LDFLAGS="$(strip $(CGO_LDFLAGS) $(RELEASE_CGO_LDFLAGS))" \
+		$(GO) build -buildmode=pie -ldflags='$(RELEASE_GO_LDFLAGS)' -o output/sandboxd -tags "seccomp apparmor" ./cmd/sandboxd
 
 release-cli:
 	@echo "Building output/sbox"
-	@CGO_ENABLED=1 GOOS=$(RELEASE_GOOS) GOARCH=$(RELEASE_GOARCH) $(GO) build -o output/sbox ./cmd/sbox
+	@CGO_ENABLED=1 GOOS=$(RELEASE_GOOS) GOARCH=$(RELEASE_GOARCH) \
+		CC="$(CC)" \
+		CGO_CFLAGS="$(strip $(CGO_CFLAGS) $(RELEASE_CGO_CFLAGS))" \
+		CGO_LDFLAGS="$(strip $(CGO_LDFLAGS) $(RELEASE_CGO_LDFLAGS))" \
+		$(GO) build -buildmode=pie -ldflags='$(RELEASE_GO_LDFLAGS)' -o output/sbox ./cmd/sbox
 
 runc-shim:
 	@echo "Building output/runc-shim"
-	@CGO_ENABLED=0 GOOS=$(RELEASE_GOOS) GOARCH=$(RELEASE_GOARCH) $(GO) build -o output/runc-shim ./cmd/runc-shim
+	@CGO_ENABLED=0 GOOS=$(RELEASE_GOOS) GOARCH=$(RELEASE_GOARCH) $(GO) build -buildmode=pie -ldflags='$(RELEASE_PURE_GO_LDFLAGS)' -o output/runc-shim ./cmd/runc-shim
 
 sandbox-logger:
 	@echo "Building output/sandbox-logger"
-	@CGO_ENABLED=0 GOOS=$(RELEASE_GOOS) GOARCH=$(RELEASE_GOARCH) $(GO) build -o output/sandbox-logger ./cmd/sandbox-logger
+	@CGO_ENABLED=0 GOOS=$(RELEASE_GOOS) GOARCH=$(RELEASE_GOARCH) $(GO) build -buildmode=pie -ldflags='$(RELEASE_PURE_GO_LDFLAGS)' -o output/sandbox-logger ./cmd/sandbox-logger
 
 firecracker-agent:
 	@echo "Building output/firecracker-agent"
